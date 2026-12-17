@@ -29,12 +29,45 @@
 #include <algorithm>
 #include <array>
 #endif
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <utility>
 
 using namespace deskflow::server;
+
+namespace {
+
+// Highest rate (in Hz) at which mouse motion is forwarded to client
+// computers.  Override with the environment variable below; 0 turns
+// coalescing off and forwards every motion event (stock behaviour).
+constexpr int kDefaultForwardedMouseHz = 1000;
+constexpr auto kForwardedMouseHzEnv = "DESKFLOW_MOUSE_FORWARD_HZ";
+
+std::chrono::steady_clock::duration forwardedMouseIntervalFromEnv()
+{
+  int hz = kDefaultForwardedMouseHz;
+  if (const char *envVal = std::getenv(kForwardedMouseHzEnv); envVal != nullptr) {
+    try {
+      hz = std::stoi(envVal);
+    } catch (const std::exception &e) {
+      LOG_ERR("invalid %s value, using %d: %s", kForwardedMouseHzEnv, kDefaultForwardedMouseHz, e.what());
+    }
+  }
+
+  if (hz <= 0) {
+    LOG_INFO("mouse motion sent to clients is not coalesced");
+    return std::chrono::steady_clock::duration::zero();
+  }
+
+  LOG_INFO("mouse motion sent to clients is coalesced to at most %d Hz", hz);
+  using namespace std::chrono;
+  return duration_cast<steady_clock::duration>(nanoseconds(1'000'000'000LL / hz));
+}
+
+} // namespace
 
 //
 // Server
@@ -65,6 +98,8 @@ Server::Server(ServerConfig &config, PrimaryClient *primaryClient, deskflow::Com
     }
     clipboard.m_clipboardData = clipboard.m_clipboard.marshall();
   }
+
+  m_secondaryMoveInterval = forwardedMouseIntervalFromEnv();
 
   // install event handlers
   m_events->addHandler(EventTypes::Timer, this, [this](const auto &) { handleSwitchWaitTimeout(); });
@@ -167,6 +202,7 @@ Server::~Server()
   m_events->removeHandler(PrimaryComputerFakeInputBegin, m_inputFilter);
   m_events->removeHandler(PrimaryComputerFakeInputEnd, m_inputFilter);
   m_events->removeHandler(Timer, this);
+  discardPendingSecondaryMove();
   stopSwitch();
 
   try {
@@ -402,6 +438,10 @@ int32_t Server::getJumpZoneSize(const BaseClientProxy *client) const
 void Server::switchComputer(BaseClientProxy *dst, int32_t x, int32_t y, bool forScreensaver)
 {
   assert(dst != nullptr);
+
+  // motion still waiting to be forwarded belongs to the computer we're
+  // leaving, so drop it rather than replay it on the new one
+  discardPendingSecondaryMove();
 
   int32_t dx;
   int32_t dy;
@@ -1599,6 +1639,9 @@ void Server::onKeyRepeat(KeyID id, KeyModifierMask mask, int32_t count, KeyButto
 void Server::onMouseDown(ButtonID id)
 {
   LOG_VERBOSE("onMouseDown id=%d", id);
+
+  // make sure the click lands where the cursor really is
+  flushPendingSecondaryMove();
   assert(m_active != nullptr);
 
   // relay
@@ -1608,6 +1651,9 @@ void Server::onMouseDown(ButtonID id)
 void Server::onMouseUp(ButtonID id)
 {
   LOG_VERBOSE("onMouseUp id=%d", id);
+
+  // make sure the release lands where the cursor really is
+  flushPendingSecondaryMove();
   assert(m_active != nullptr);
 
   // relay
@@ -1712,6 +1758,83 @@ bool Server::onMouseMovePrimary(int32_t x, int32_t y)
 }
 
 void Server::onMouseMoveSecondary(int32_t dx, int32_t dy)
+{
+  using namespace std::chrono;
+
+  // coalescing turned off: forward every event as before
+  if (m_secondaryMoveInterval <= steady_clock::duration::zero()) {
+    processMouseMoveSecondary(dx, dy);
+    return;
+  }
+
+  // a zero move is used internally to re-sync the position; send anything
+  // pending first, then handle it straight away
+  if (dx == 0 && dy == 0) {
+    flushPendingSecondaryMove();
+    processMouseMoveSecondary(0, 0);
+    return;
+  }
+
+  m_pendingSecondaryDx += dx;
+  m_pendingSecondaryDy += dy;
+
+  // send right away if the last send was long enough ago.  this keeps the
+  // first movement after a pause instant, and a steady stream of motion
+  // goes out at the capped rate without needing the timer.
+  const auto sinceLastSend = steady_clock::now() - m_lastSecondaryMoveSent;
+  if (sinceLastSend >= m_secondaryMoveInterval) {
+    flushPendingSecondaryMove();
+    return;
+  }
+
+  // otherwise make sure the leftover motion goes out once the interval is
+  // up, even if the mouse stops moving
+  if (m_secondaryMoveFlushTimer == nullptr) {
+    const double waitSeconds = duration<double>(m_secondaryMoveInterval - sinceLastSend).count();
+    m_secondaryMoveFlushTimer = m_events->newOneShotTimer(waitSeconds, nullptr);
+    m_events->addHandler(EventTypes::Timer, m_secondaryMoveFlushTimer, [this](const auto &) {
+      handleSecondaryMoveFlushTimeout();
+    });
+  }
+}
+
+void Server::flushPendingSecondaryMove()
+{
+  cancelSecondaryMoveFlushTimer();
+  if (m_pendingSecondaryDx == 0 && m_pendingSecondaryDy == 0) {
+    return;
+  }
+
+  // clear the pending motion before processing it, since processing can
+  // switch computers
+  const int32_t dx = std::exchange(m_pendingSecondaryDx, 0);
+  const int32_t dy = std::exchange(m_pendingSecondaryDy, 0);
+  m_lastSecondaryMoveSent = std::chrono::steady_clock::now();
+  processMouseMoveSecondary(dx, dy);
+}
+
+void Server::discardPendingSecondaryMove()
+{
+  cancelSecondaryMoveFlushTimer();
+  m_pendingSecondaryDx = 0;
+  m_pendingSecondaryDy = 0;
+}
+
+void Server::cancelSecondaryMoveFlushTimer()
+{
+  if (m_secondaryMoveFlushTimer != nullptr) {
+    m_events->removeHandler(EventTypes::Timer, m_secondaryMoveFlushTimer);
+    m_events->deleteTimer(m_secondaryMoveFlushTimer);
+    m_secondaryMoveFlushTimer = nullptr;
+  }
+}
+
+void Server::handleSecondaryMoveFlushTimeout()
+{
+  flushPendingSecondaryMove();
+}
+
+void Server::processMouseMoveSecondary(int32_t dx, int32_t dy)
 {
   LOG_VERBOSE("mouse move on secondary: %+d,%+d", dx, dy);
 
@@ -1886,6 +2009,9 @@ void Server::onMouseMoveSecondary(int32_t dx, int32_t dy)
 void Server::onMouseWheel(int32_t xDelta, int32_t yDelta)
 {
   LOG_VERBOSE("onMouseWheel %+d,%+d", xDelta, yDelta);
+
+  // scroll whatever is under the cursor's real position
+  flushPendingSecondaryMove();
   assert(m_active != nullptr);
 
   // relay

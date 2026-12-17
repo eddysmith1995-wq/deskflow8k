@@ -17,6 +17,7 @@
 #include "deskflow/MouseTypes.h"
 #include "server/Config.h"
 
+#include <chrono>
 #include <climits>
 #include <map>
 #include <mutex>
@@ -337,6 +338,13 @@ private:
   void onMouseMoveSecondary(int32_t dx, int32_t dy);
   void onMouseWheel(int32_t xDelta, int32_t yDelta);
 
+  // coalescing of mouse motion forwarded to client computers
+  void processMouseMoveSecondary(int32_t dx, int32_t dy);
+  void flushPendingSecondaryMove();
+  void discardPendingSecondaryMove();
+  void cancelSecondaryMoveFlushTimer();
+  void handleSecondaryMoveFlushTimeout();
+
   // add client to list and attach event handlers for client
   bool addClient(BaseClientProxy *);
 
@@ -439,6 +447,17 @@ private:
   int32_t m_yDelta = 0;
   int32_t m_xDelta2 = 0;
   int32_t m_yDelta2 = 0;
+
+  // high polling rate mice (4000-8000 Hz) produce one motion event per
+  // report.  forwarding every one of them to a client computer floods the
+  // connection and the client, so motion headed to a client is summed and
+  // sent at most once per interval.  motion on the server itself is not
+  // affected.  an interval of zero forwards every event (stock behaviour).
+  std::chrono::steady_clock::duration m_secondaryMoveInterval{};
+  std::chrono::steady_clock::time_point m_lastSecondaryMoveSent{};
+  int32_t m_pendingSecondaryDx = 0;
+  int32_t m_pendingSecondaryDy = 0;
+  EventQueueTimer *m_secondaryMoveFlushTimer = nullptr;
 
   int32_t m_xSaver;
   int32_t m_ySaver;
