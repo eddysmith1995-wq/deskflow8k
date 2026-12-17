@@ -277,6 +277,13 @@ private:
   int32_t m_xCursor = 0;
   int32_t m_yCursor = 0;
 
+  // where the cursor was last seen while relaying motion to a client.  the
+  // hook swallows real motion while relaying, so the cursor normally stays
+  // put and doesn't need re-centering on every mouse report.
+  bool m_secondaryRestValid = false;
+  int32_t m_xSecondaryRest = 0;
+  int32_t m_ySecondaryRest = 0;
+
   // last clipboard
   uint32_t m_sequenceNumber = 0;
 

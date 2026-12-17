@@ -261,6 +261,7 @@ void MSWindowsComputer::enter()
 
   // now on computer
   m_isOnComputer = true;
+  m_secondaryRestValid = false;
   setupMouseKeys();
 }
 
@@ -316,6 +317,7 @@ void MSWindowsComputer::leave()
 
   // now off computer
   m_isOnComputer = false;
+  m_secondaryRestValid = false;
 }
 
 bool MSWindowsComputer::setClipboard(ClipboardID, const IClipboard *src)
@@ -1247,12 +1249,36 @@ bool MSWindowsComputer::onMouseMove(int32_t mx, int32_t my)
     // motion on primary computer
     sendEvent(EventTypes::PrimaryComputerMotionOnPrimary, MotionInfo::alloc(m_xCursor, m_yCursor));
   } else {
-    // the motion is on the secondary computer, so we warp mouse back to
-    // center on the server computer. if we don't do this, then the mouse
-    // will always try to return to the original entry point on the
-    // secondary computer.
-    LOG_VERBOSE("centering cursor on motion: %+d,%+d", m_xCenter, m_yCenter);
-    warpCursorNoFlush(m_xCenter, m_yCenter);
+    // the motion is on the secondary computer.  the hook swallows the real
+    // motion while it's being relayed, so the cursor normally doesn't move
+    // at all.  if it's still where we last saw it, skip re-centering.
+    // re-centering on every report is costly, drops motion that arrives
+    // mid-warp and measures queued motion from the wrong point, which makes
+    // high polling rate mice (4000-8000 Hz) lag badly on client computers.
+    POINT pos{};
+    bool cursorAtRest = false;
+    if (m_secondaryRestValid && getThisCursorPos(&pos)) {
+      cursorAtRest = (pos.x == m_xSecondaryRest && pos.y == m_ySecondaryRest);
+    }
+    if (!cursorAtRest) {
+      // the cursor moved (or this is the first motion since leaving), so
+      // warp mouse back to center on the server computer. if we don't do
+      // this, then the mouse will always try to return to the original
+      // entry point on the secondary computer.
+      LOG_VERBOSE("centering cursor on motion: %+d,%+d", m_xCenter, m_yCenter);
+      warpCursorNoFlush(m_xCenter, m_yCenter);
+
+      // remember where the cursor really ended up
+      POINT warped{};
+      m_secondaryRestValid = getThisCursorPos(&warped);
+      m_xSecondaryRest = warped.x;
+      m_ySecondaryRest = warped.y;
+    }
+
+    // the next motion is measured from where the cursor actually is
+    if (m_secondaryRestValid) {
+      saveMousePosition(m_xSecondaryRest, m_ySecondaryRest);
+    }
 
     // examine the motion.  if it's about the distance
     // from the center of the computer to an edge then
